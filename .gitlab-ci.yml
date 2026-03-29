@@ -1,0 +1,148 @@
+# ============================================
+# UAV Platform Frontend - GitLab CI/CD
+# Mode: Full Auto (Build + Deploy)
+# Build: CI/CD builds React app
+# Deploy: Automatic on push
+# ============================================
+
+stages:
+  - install
+  - build
+  - docker
+  - deploy
+
+variables:
+  IMAGE_FRONTEND: $CI_REGISTRY_IMAGE/frontend
+  npm_config_cache: "$CI_PROJECT_DIR/.npm"
+
+cache:
+  key: ${CI_COMMIT_REF_SLUG}
+  paths:
+    - .npm/
+    - node_modules/
+
+# ============================================
+# Stage 1: Install Dependencies
+# ============================================
+install:
+  stage: install
+  image: node:20-alpine
+  script:
+    - npm ci --cache .npm --prefer-offline
+  artifacts:
+    paths:
+      - node_modules/
+    expire_in: 1 hour
+
+# ============================================
+# Stage 2: Build Application
+# ============================================
+build:
+  stage: build
+  image: node:20-alpine
+  needs: [install]
+  script:
+    - echo "Building frontend..."
+    - npm run build
+    - echo "✅ Build completed"
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 hour
+  only:
+    - main
+    - develop
+
+# ============================================
+# Stage 3: Build & Push Docker Image
+# ============================================
+docker-frontend:
+  stage: docker
+  image: docker:29
+  services:
+    - docker:29-dind
+  needs: [build]
+  before_script:
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+  script:
+    - echo "Building Docker image..."
+    - docker build -t $IMAGE_FRONTEND:latest -t $IMAGE_FRONTEND:$CI_COMMIT_SHORT_SHA .
+    - docker push $IMAGE_FRONTEND:latest
+    - docker push $IMAGE_FRONTEND:$CI_COMMIT_SHORT_SHA
+    - echo "✅ Image pushed to registry"
+  only:
+    - main
+    - develop
+
+# ============================================
+# Stage 4: Deploy to Server
+# ============================================
+deploy:
+  stage: deploy
+  image: alpine:3.20
+  needs: [docker-frontend]
+  before_script:
+    - apk add --no-cache openssh-client curl
+    - echo "🔍 DEBUG - Checking variables..."
+    - echo "SSH_HOST=$SSH_HOST"
+    - echo "SSH_USER=$SSH_USER"
+    - echo "DEPLOY_PATH=$DEPLOY_PATH"
+    - echo "SSH_PRIVATE_KEY length=$(echo -n "$SSH_PRIVATE_KEY" | wc -c)"
+    - mkdir -p ~/.ssh
+    - echo "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
+    - chmod 600 ~/.ssh/id_ed25519
+    - |
+      cat > ~/.ssh/config <<EOF
+      Host *
+        StrictHostKeyChecking no
+        UserKnownHostsFile /dev/null
+        LogLevel VERBOSE
+      EOF
+    - echo "✅ SSH config created"
+    - echo "🔍 Testing SSH connection..."
+    - ssh -v $SSH_USER@$SSH_HOST "echo '✅ SSH connection OK'" || echo "⚠️ SSH test failed"
+  script:
+    - |
+      echo "🚀 Starting frontend deployment..."
+      echo "📍 Target: $SSH_USER@$SSH_HOST:$DEPLOY_PATH"
+      
+      ssh $SSH_USER@$SSH_HOST "
+        set -x
+        echo '📂 Changing to deploy path...'
+        cd $DEPLOY_PATH || exit 1
+        
+        echo '🔄 Pulling frontend image...'
+        docker compose pull frontend || exit 1
+        
+        echo '🚀 Starting frontend...'
+        docker compose up -d frontend || exit 1
+        
+        echo '⏳ Waiting for frontend...'
+        sleep 5
+        
+        echo '📊 Container status:'
+        docker compose ps
+        
+        echo '🔍 Frontend logs (last 20 lines):'
+        docker compose logs --tail=20 frontend
+        
+        echo '🏥 Testing frontend health...'
+        curl -f http://localhost:80 -I || echo '⚠️ Health check warning'
+        
+        echo '✅ Frontend deployment completed!'
+      "
+    - echo "🎉 Frontend deployment successful!"
+  after_script:
+    - |
+      if [ $CI_JOB_STATUS != 'success' ]; then
+        echo "❌ Job failed! Collecting debug info..."
+        ssh $SSH_USER@$SSH_HOST "
+          cd $DEPLOY_PATH
+          echo '=== Frontend Container Status ==='
+          docker compose ps frontend
+          echo '=== Frontend Logs ==='
+          docker compose logs --tail=50 frontend
+        " || echo "Could not collect debug info"
+      fi
+  only:
+    - main
